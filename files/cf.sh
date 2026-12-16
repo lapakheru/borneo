@@ -1,91 +1,39 @@
-#!/bin/bash
-# Color
-RED='\033[0;31m'
-NC='\033[0m'
-GREEN='\033[0;32m'
-ORANGE='\033[0;33m'
-BLUE='\033[0;34m'
-PURPLE='\033[0;35m'
-CYAN='\033[0;36m'
-LIGHT='\033[0;37m'
-# ==========================================
-# Getting
-MYIP=$(wget -qO- ipinfo.io/ip);
-echo "Checking VPS"
-IZIN=$( curl ipinfo.io/ip | grep $MYIP )
-if [ $MYIP = $MYIP ]; then
-echo -e "${NC}${GREEN}Permission Accepted...${NC}"
-else
-echo -e "${NC}${RED}Permission Denied!${NC}";
-echo -e "${NC}${LIGHT}Izin Dulu Sama Rasi!!"
-exit 0
-fi
-clear
-apt install jq curl -y
-###DOM#AIN=installer.my.id
-DOMAIN=borneossh.my.id
-sub=$(</dev/urandom tr -dc a-z0-9 | head -c6)
-SUB_DOMAIN=${sub}.borneossh.my.id
-CF_ID=nenicuget@gmail.com
-CF_KEY=70fbe8d33ecf4186c7a98214113eb5b531500
+#!/usr/bin/env bash
 set -euo pipefail
-IP=$(wget -qO- ipinfo.io/ip);
-echo "Updating DNS for ${SUB_DOMAIN}..."
-ZONE=$(curl -sLX GET "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}&status=active" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" | jq -r .result[0].id)
+umask 077
 
-RECORD=$(curl -sLX GET "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records?name=${SUB_DOMAIN}" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" | jq -r .result[0].id)
+read_secret() {
+    local path="/etc/borneo/secrets/$1" value
+    [[ -f $path && ! -L $path && $(stat -c '%u:%a' "$path") == 0:600 ]] || return 1
+    IFS= read -r value < "$path" || [[ -n $value ]] || return 1
+    printf '%s' "$value"
+}
 
-if [[ "${#RECORD}" -le 10 ]]; then
-     RECORD=$(curl -sLX POST "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" \
-     --data '{"type":"A","name":"'${SUB_DOMAIN}'","content":"'${IP}'","ttl":120,"proxied":false}' | jq -r .result.id)
+zone=borneossh.my.id
+token=${BORNEO_CF_TOKEN:-$(read_secret cloudflare-token || true)}
+zone_id=${BORNEO_CF_ZONE_ID:-$(read_secret cloudflare-zone-id || true)}
+if [[ ! $token =~ ^[a-zA-Z0-9_-]+$ || ! $zone_id =~ ^[a-fA-F0-9]{32}$ ]]; then
+    printf '%s\n' 'Domain script membutuhkan Cloudflare DNS Edit token dan zone ID; atau pilih domain sendiri.' >&2
+    exit 1
 fi
+ip=$(curl -4fsS --max-time 15 https://ipv4.icanhazip.com)
+[[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+label=$(openssl rand -hex 4)
+sub="$label.$zone"
 
-RESULT=$(curl -sLX PUT "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${RECORD}" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" \
-     --data '{"type":"A","name":"'${SUB_DOMAIN}'","content":"'${IP}'","ttl":120,"proxied":false}')
+create_record() {
+    local name=$1 body
+    body=$(jq -cn --arg name "$name" --arg ip "$ip" '{type:"A",name:$name,content:$ip,ttl:120,proxied:false}') || return 1
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+        curl -q -fsS --max-time 20 --config - -H 'Content-Type: application/json' \
+            --data "$body" "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records" |
+        jq -er 'select(.success == true) | .result.id' >/dev/null
+}
 
-WILD_DOMAIN="*.$sub"
-set -euo pipefail
-echo ""
-echo "Updating DNS for ${WILD_DOMAIN}..."
-ZONE=$(curl -sLX GET "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}&status=active" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" | jq -r .result[0].id)
-
-RECORD=$(curl -sLX GET "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records?name=${WILD_DOMAIN}" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" | jq -r .result[0].id)
-
-if [[ "${#RECORD}" -le 10 ]]; then
-     RECORD=$(curl -sLX POST "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" \
-     --data '{"type":"A","name":"'${WILD_DOMAIN}'","content":"'${IP}'","ttl":120,"proxied":false}' | jq -r .result.id)
-fi
-
-RESULT=$(curl -sLX PUT "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${RECORD}" \
-     -H "X-Auth-Email: ${CF_ID}" \
-     -H "X-Auth-Key: ${CF_KEY}" \
-     -H "Content-Type: application/json" \
-     --data '{"type":"A","name":"'${WILD_DOMAIN}'","content":"'${IP}'","ttl":120,"proxied":false}')
-echo "Host : $SUB_DOMAIN"
-echo $SUB_DOMAIN > /root/domain
-# / / Make Main Directory
-mkdir -p /usr/bin/xray
+printf 'Updating DNS for %s...\n' "$sub"
+create_record "$sub"
+create_record "*.$sub"
 mkdir -p /etc/xray
-cp /root/domain /etc/xray
-rm -f /root/cf.sh
+printf '%s\n' "$sub" > /etc/xray/domain
+printf '%s\n' "$sub" > /root/domain
+printf 'Host : %s\n' "$sub"

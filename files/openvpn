@@ -1,4 +1,5 @@
 #!/bin/bash
+BORNEO_ASSET_BASE=${BORNEO_ASSET_BASE:-https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/}
 export DEBIAN_FRONTEND=noninteractive
 OS=`uname -m`;
 MYIP=$(wget -qO- ipinfo.io/ip);
@@ -7,13 +8,16 @@ MYIP2="s/xxxxxxxxx/$domain/g";
 
 # --- 1. INSTALL OVPN ---
 function ovpn_install() {
-    rm -rf /etc/openvpn
-    mkdir -p /etc/openvpn
-    # Perbaikan link github agar menggunakan RAW (lebih stabil)
-    wget -O /etc/openvpn/vpn.zip "https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/config/vpn.zip" >/dev/null 2>&1
-    unzip -d /etc/openvpn/ /etc/openvpn/vpn.zip
-    rm -f /etc/openvpn/vpn.zip
-    chown -R root:root /etc/openvpn/server/easy-rsa/
+    local work
+    work=$(mktemp -d) || return 1
+    if ! mkdir -p /etc/openvpn ||
+       ! curl -fsSL "${BORNEO_ASSET_BASE}config/vpn.zip" -o "$work/vpn.zip" ||
+       ! curl -fsSL "${BORNEO_ASSET_BASE}files/borneo-openvpn-pki" -o "$work/pki" ||
+       ! unzip -o "$work/vpn.zip" -d /etc/openvpn || ! bash "$work/pki" /etc/openvpn/server; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    rm -rf -- "$work"
 }
 
 # --- 2. KONFIGURASI SERVER ---
@@ -129,7 +133,7 @@ function cert_ovpn() {
     # --- DOWNLOAD LOGO ---
     # Mengambil logo.png dari GitHub Anda
     rm -f /var/www/html/logo.png /var/www/html/logo.jpg
-    wget -q -O /var/www/html/logo.png "https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/ssh/logo.png"
+    wget -q -O /var/www/html/logo.png "${BORNEO_ASSET_BASE}ssh/logo.png"
     
     # Fallback jika logo gagal didownload (pakai placeholder)
     if [ ! -f /var/www/html/logo.png ]; then
@@ -264,8 +268,8 @@ EOF
 }
 
 function install_ovpn() {
-    ovpn_install
-    config_easy
+    ovpn_install || return 1
+    config_easy || return 1
     make_follow
     make_follow
     cert_ovpn

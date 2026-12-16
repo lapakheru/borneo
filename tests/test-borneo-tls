@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Offline regression tests: no systemd, public DNS, production paths or ACME orders.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+helper=files/borneo-tls
+if [[ ! -f $helper ]]; then echo 'FAIL: no safe TLS publisher; legacy cat | tee truncates hap.pem on missing inputs' >&2; exit 1; fi
+# shellcheck source=files/borneo-tls
+source "$helper"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cd "$tmp"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+reject() { if "$@" 2>/dev/null; then fail "unexpected success: $*"; fi; }
+
+validate_domain tunnel.example.org
+for bad in example '*.example.org' 'https://example.org' 'a&b.example.org' '-bad.example.org' 'bad-.example.org' 'a..org' '127.0.0.1'; do
+    reject validate_domain "$bad"
+done
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Test-CA -days 2 -keyout ca.key -out ca.crt >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -subj /CN=tunnel.example.org -keyout leaf.key -out leaf.csr >/dev/null 2>&1
+printf 'subjectAltName=DNS:tunnel.example.org\nextendedKeyUsage=serverAuth\n' > extensions
+openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -set_serial 1 -days 1 -extfile extensions -out leaf.crt >/dev/null 2>&1
+cat leaf.crt ca.crt > fullchain
+: > empty
+printf 'previous working bundle\n' > hap.pem
+cp hap.pem previous.pem
+reject build_pem empty leaf.key hap.pem tunnel.example.org ca.crt
+cmp previous.pem hap.pem || fail 'empty certificate must not clobber live PEM'
+reject build_pem fullchain ca.key hap.pem tunnel.example.org ca.crt
+cmp previous.pem hap.pem || fail 'mismatched key must not clobber live PEM'
+reject build_pem fullchain leaf.key hap.pem wrong.example.org ca.crt
+cmp previous.pem hap.pem || fail 'wrong hostname must not clobber live PEM'
+reject build_pem leaf.crt leaf.key hap.pem tunnel.example.org empty
+build_pem fullchain leaf.key hap.pem tunnel.example.org ca.crt
+cat fullchain leaf.key > expected.pem
+cmp expected.pem hap.pem || fail 'expected fullchain then private key'
+printf 'PASS: domain validation, verified fullchain/key, failed deployment preserves old PEM, valid PEM replaced\n'
+
+# Simulate host interactions only. Exercise port release/restoration and DNS checks.
+TLS_STATE=$PWD
+work=$(mktemp -d "$TLS_STATE/run.XXXXXX")
+curl() { printf '203.0.113.8\n'; }
+dig() {
+    printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 42\n'
+    if [[ $* == *' A '* ]]; then printf 'tunnel.example.org. 60 IN A %s\n' "${TEST_A:-203.0.113.8}"; fi
+    if [[ -n ${TEST_AAAA:-} && $* == *' AAAA '* ]]; then printf 'tunnel.example.org. 60 IN AAAA %s\n' "$TEST_AAAA"; fi
+    return 0
+}
+validate_dns tunnel.example.org
+TEST_A=203.0.113.10 reject validate_dns tunnel.example.org
+TEST_AAAA=2001:db8::1 reject validate_dns tunnel.example.org
+ss() {
+    [[ -e port80 ]] && cat port80
+    return 0
+}
+systemctl() {
+    case $1 in
+        stop) rm port80; printf 'stop %s\n' "$2" >> calls ;;
+        start) printf 'start %s\n' "$2" >> calls ;;
+        is-active) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+printf 'LISTEN users:(("other",pid=10,fd=1))\n' > port80
+reject release_port tunnel.example.org "$work"
+[[ ! -e calls ]] || fail 'unknown listener must not be stopped'
+printf 'LISTEN users:(("haproxy",pid=10,fd=1))\n' > port80
+release_port tunnel.example.org "$work"
+[[ ! -e port80 && -s $work/stopped ]] || fail 'expected HAProxy listener to be stopped and recorded'
+restore_port "$work"
+[[ $(cat calls) == $'stop haproxy\nstart haproxy' && ! -e $work/stopped ]] || fail 'expected exact restoration'
+printf 'PASS: DNS A/AAAA checks and port-80 service restoration\n'
+
+# Exercise the real orchestration with fake ACME and systemd; no live paths.
+TLS_STATE="$PWD/state"
+if [[ -n ${MSYSTEM:-} ]]; then
+    # The Windows filesystem cannot apply Linux directory ownership/modes.
+    install() {
+        [[ $# == 4 && $1 == -d && $2 == -m && $3 == 0700 ]] || return 1
+        mkdir -p -- "$4"
+    }
+fi
+if ! command -v flock >/dev/null; then
+    # Git Bash on Windows does not provide util-linux flock; CI uses the real lock.
+    flock() { return 0; }
+fi
+acme_call() {
+    case $1 in
+        --renew)
+            case $scenario in
+                skip) return 2 ;;
+                ok|timeout|fail)
+                    release_port tunnel.example.org "$BORNEO_TLS_WORK" || return 1
+                    case $scenario in ok) return 0 ;; timeout) return 124 ;; *) return 1 ;; esac ;;
+            esac ;;
+        --install-cert) cp fullchain "$5" && cp leaf.key "$7" ;;
+    esac
+}
+publish_tls() {
+    validate_pair "$1" "$2" "$3" ca.crt && printf 'published\n' >> calls && restore_port "$4"
+}
+for scenario in timeout fail ok skip; do
+    printf 'LISTEN users:(("haproxy",pid=10,fd=1))\n' > port80
+    : > calls
+    case $scenario in
+        timeout|fail)
+            if (run_acme renew tunnel.example.org live) 2> errors; then fail "$scenario falsely succeeded"; fi
+            [[ $(cat calls) == $'stop haproxy\nstart haproxy' ]] || { cat errors >&2; fail "$scenario did not restore the listener"; }
+            case $scenario in
+                timeout) grep -q 'melampaui batas waktu' errors ;;
+                fail) grep -q 'ACME gagal' errors ;;
+            esac ;;
+        ok|skip)
+            (run_acme renew tunnel.example.org live) || fail "$scenario renewal failed"
+            case $scenario in
+                ok) [[ $(cat calls) == $'stop haproxy\npublished\nstart haproxy' ]] || fail 'renewal deployment order';;
+                skip) [[ $(cat calls) == published ]] || fail 'not-due renewal interrupted the listener';;
+            esac ;;
+    esac
+    if compgen -G "$TLS_STATE/run.*" >/dev/null; then fail "$scenario left a journal behind"; fi
+done
+stale=$(mktemp -d "$TLS_STATE/run.XXXXXX")
+printf 'haproxy\n' > "$stale/stopped"
+recover
+[[ ! -e $stale ]] || fail 'recovery did not consume the interrupted journal'
+printf 'PASS: renewal success, not-due, ACME failure, timeout and stale listener recovery\n'

@@ -1,4 +1,5 @@
 #!/bin/bash
+BORNEO_ASSET_BASE=${BORNEO_ASSET_BASE:-https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/}
 export DEBIAN_FRONTEND=noninteractive
 OS=`uname -m`;
 MYIP=$(wget -qO- ipinfo.io/ip);
@@ -6,12 +7,16 @@ domain=$(cat /root/domain)
 MYIP2="s/xxxxxxxxx/$domain/g";
 
 function ovpn_install() {
-    rm -rf /etc/openvpn
-    mkdir -p /etc/openvpn
-    wget -O /etc/openvpn/vpn.zip "https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/config/vpn.zip" >/dev/null 2>&1
-    unzip -d /etc/openvpn/ /etc/openvpn/vpn.zip
-    rm -f /etc/openvpn/vpn.zip
-    chown -R root:root /etc/openvpn/server/easy-rsa/
+    local work
+    work=$(mktemp -d) || return 1
+    if ! mkdir -p /etc/openvpn ||
+       ! curl -fsSL "${BORNEO_ASSET_BASE}config/vpn.zip" -o "$work/vpn.zip" ||
+       ! curl -fsSL "${BORNEO_ASSET_BASE}files/borneo-openvpn-pki" -o "$work/pki" ||
+       ! unzip -o "$work/vpn.zip" -d /etc/openvpn || ! bash "$work/pki" /etc/openvpn/server; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    rm -rf -- "$work"
 }
 
 function config_easy() {
@@ -102,7 +107,7 @@ function cert_ovpn() {
 
     # --- DOWNLOAD LOGO ---
     rm -f logo.png logo.jpg
-    wget -q -O logo.png "https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/ssh/logo.png"
+    wget -q -O logo.png "${BORNEO_ASSET_BASE}ssh/logo.png"
     if [ ! -f logo.png ]; then
         wget -q -O logo.png "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c3/Python-logo-notext.svg/1200px-Python-logo-notext.svg.png"
     fi
@@ -230,4 +235,4 @@ EOF
 }
 
 # JALANKAN INSTALLER
-install_ovpn
+ovpn_install && config_easy && make_follow && cert_ovpn

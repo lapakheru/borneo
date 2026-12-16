@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+server_dir=${1:?OpenVPN server directory required}
+cd -- "$server_dir"
+if [[ -s ca.crt && -s server.crt && -s server.key ]]; then
+    chmod 0600 server.key
+    exit 0
+fi
+[[ ! -e ca.crt && ! -e server.crt && ! -e server.key ]] || {
+    echo 'OpenVPN PKI incomplete; restore it or migrate it before retrying.' >&2
+    exit 1
+}
+[[ -x /usr/share/easy-rsa/easyrsa && -s dh2048.pem ]]
+tmp=$(mktemp -d "$PWD/.pki.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+export EASYRSA_BATCH=1 EASYRSA_PKI="$tmp/pki"
+/usr/share/easy-rsa/easyrsa init-pki
+EASYRSA_REQ_CN="Borneo OpenVPN CA" /usr/share/easy-rsa/easyrsa build-ca nopass
+/usr/share/easy-rsa/easyrsa build-server-full server nopass
+openssl verify -CAfile "$EASYRSA_PKI/ca.crt" -purpose sslserver "$EASYRSA_PKI/issued/server.crt"
+install -m 0644 "$EASYRSA_PKI/ca.crt" ca.crt
+install -m 0644 "$EASYRSA_PKI/issued/server.crt" server.crt
+install -m 0600 "$EASYRSA_PKI/private/server.key" server.key
+# The signing key stays on this host and is not served or copied into client profiles.
+mv -- "$EASYRSA_PKI" .borneo-pki

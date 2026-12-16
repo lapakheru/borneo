@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# Standalone HTTP-01 issuance and deployment for NGINX/HAProxy.
+error() { printf 'Borneo TLS: %s\n' "$*" >&2; return 1; }
+
+validate_domain() {
+    local domain=$1 label
+    local -a labels
+    local LC_ALL=C
+    [[ ${#domain} -le 253 && $domain =~ ^[a-zA-Z0-9.-]+$ && $domain != .* && $domain != *. && $domain != *..* && $domain == *.* && ${domain##*.} =~ [a-zA-Z] ]] || return 1
+    IFS=. read -r -a labels <<< "$domain"
+    for label in "${labels[@]}"; do
+        [[ $label =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || return 1
+    done
+}
+
+validate_pair() (
+    set -o pipefail
+    local cert=$1 key=$2 domain=$3 ca=${4:-/etc/ssl/certs/ca-certificates.crt} cert_pub key_pub
+    [[ -s $cert && -s $key ]] || { error 'fullchain atau private key kosong/tidak ada'; exit 1; }
+    # Parse and authenticate the leaf/chain; check hostname, purpose and validity dates.
+    openssl verify -CAfile "$ca" -purpose sslserver -verify_hostname "$domain" -untrusted "$cert" "$cert" >/dev/null || exit 1
+    cert_pub=$(openssl x509 -in "$cert" -pubkey -noout) || exit 1
+    key_pub=$(openssl pkey -in "$key" -passin pass: -pubout) || exit 1
+    [[ $cert_pub == "$key_pub" ]] || error 'private key tidak cocok dengan sertifikat'
+)
+
+build_pem() (
+    local cert=$1 key=$2 target=$3 domain=$4 tmp
+    umask 077
+    validate_pair "$cert" "$key" "$domain" "${5:-}" || exit 1
+    tmp=$(mktemp -- "${target}.XXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    cat -- "$cert" "$key" > "$tmp" && [[ -s $tmp ]] && chmod 0600 "$tmp" && mv -fT -- "$tmp" "$target"
+)
+
+validate_dns() {
+    local domain=$1 ip ipv4 ipv6 response status
+    ip=$(curl -4fsS --max-time 15 https://ipv4.icanhazip.com) || return 1
+    [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { error 'IPv4 publik tidak terdeteksi'; return 1; }
+    # Use a public resolver; reject split targets and IPv6 for the IPv4-only installer.
+    response=$(dig @1.1.1.1 +time=4 +tries=2 +noall +comments +answer A "$domain.") || return 1
+    [[ $response == *'status: NOERROR,'* ]] || { error "resolusi A gagal: $domain"; return 1; }
+    ipv4=$(awk '$4 == "A" { print $5 }' <<< "$response" | sort -u)
+    response=$(dig @1.1.1.1 +time=4 +tries=2 +noall +comments +answer AAAA "$domain.") || return 1
+    status=$(awk '/status: NOERROR,/ { print "ok"; exit }' <<< "$response")
+    [[ $status == ok ]] || { error "resolusi AAAA gagal: $domain"; return 1; }
+    ipv6=$(awk '$4 == "AAAA" { print $5 }' <<< "$response")
+    [[ $ipv4 == "$ip" && -z $ipv6 ]] || error "DNS $domain harus memiliki A yang menunjuk hanya ke $ip dan tidak memiliki AAAA (gunakan DNS-only)."
+}
+
+release_port() {
+    local domain=$1 work=$2 sockets socket unit
+    [[ $work == "$TLS_STATE"/run.* && -d $work ]] || { error 'jalankan ACME melalui borneo-tls'; return 1; }
+    validate_domain "$domain" && validate_dns "$domain" || return 1
+    sockets=$(ss -H -ltnp 'sport = :80') || return 1
+    while IFS= read -r socket; do
+        [[ -z $socket || $socket == *'"nginx",'* || $socket == *'"haproxy",'* ]] || { error 'TCP 80 dipakai proses lain; tidak dihentikan otomatis'; return 1; }
+    done <<< "$sockets"
+    for unit in nginx haproxy; do
+        if [[ $sockets == *\""$unit"\",* ]] && systemctl is-active --quiet "$unit"; then
+            # Record before stopping, so cleanup also runs on partial stop failure.
+            printf '%s\n' "$unit" >> "$work/stopped" && systemctl stop "$unit" || return 1
+        fi
+    done
+    sockets=$(ss -H -ltn 'sport = :80') || return 1
+    [[ -z $sockets ]] || error 'TCP 80 masih terpakai; HTTP-01 standalone tidak bisa dimulai'
+}
+
+restore_port() {
+    local work=$1 unit result=0
+    [[ -s $work/stopped ]] || return 0
+    while IFS= read -r unit; do
+        systemctl start "$unit" && systemctl is-active --quiet "$unit" || result=1
+    done < "$work/stopped"
+    if (( result == 0 )); then rm -f -- "$work/stopped" || return 1; fi
+    return "$result"
+}
+
+# Also called by systemd after a timeout, including if Bash could not run its trap.
+# The caller must hold the deployment lock before recovering old journals.
+recover_one() {
+    local work=$1 result=0
+    rollback_pending "$work" || result=1
+    restore_port "$work" || result=1
+    (( result == 0 )) && rm -rf -- "$work"
+}
+
+recover_work() {
+    local work result=0
+    for work in "$TLS_STATE"/run.*; do
+        [[ -d $work ]] || continue
+        if ! recover_one "$work"; then
+            error "pemulihan belum selesai; jurnal tersimpan di $work"
+            result=1
+        fi
+    done
+    return "$result"
+}
+
+recover() (
+    [[ -d $TLS_STATE ]] || exit 0
+    exec 9>"$TLS_STATE/lock" || exit 1
+    # Another live invocation owns its own cleanup; never touch its journal.
+    flock -n -E 75 9 || { local rc=$?; [[ $rc == 75 ]] && exit 0; exit "$rc"; }
+    recover_work
+)
+
+acme_call() {
+    # Leave time for restoration before systemd's outer start timeout.
+    timeout -k 10s 8m "$ACME" --home "$TLS_STATE/acme" "$@" 9>&-
+}
+
+bootstrap_acme() {
+    local work=$1
+    [[ -x $ACME ]] && return 0
+    local commit=b97f768379c96213161ff2f8d2ae8a67dbf0411b # official acme.sh 3.1.8
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 120 \
+        "https://codeload.github.com/acmesh-official/acme.sh/tar.gz/$commit" -o "$work/acme.tar.gz" &&
+        tar -xzf "$work/acme.tar.gz" -C "$work" &&
+        (cd "$work/acme.sh-$commit" && ./acme.sh --install --home "$TLS_STATE/acme" --nocron --noprofile) && [[ -x $ACME ]]
+}
+
+check_configs() {
+    nginx -t && haproxy -c -f /etc/haproxy/haproxy.cfg
+}
+
+reload_tls() {
+    local unit mode=${1:-reload}
+    for unit in nginx haproxy; do
+        if systemctl is-active --quiet "$unit"; then
+            if [[ $mode != ensure ]]; then
+                systemctl reload "$unit" && systemctl is-active --quiet "$unit" || return 1
+            fi
+        elif [[ $mode != rollback ]]; then
+            systemctl start "$unit" && systemctl is-active --quiet "$unit" || return 1
+        fi
+    done
+}
+
+restore_file() (
+    local backup=$1 target=$2 tmp
+    tmp=$(mktemp -- "${target}.rollback.XXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    cp -p -- "$backup" "$tmp" && mv -fT -- "$tmp" "$target"
+)
+
+rollback_pending() {
+    local work=$1 mode target backup result=0
+    local -a targets=(/etc/xray/xray.crt /etc/xray/xray.key /etc/haproxy/hap.pem)
+    [[ -s $work/pending ]] || return 0
+    mode=$(< "$work/pending") || return 1
+    if [[ $mode == switch ]]; then targets+=(/etc/xray/domain /var/lib/kyt/ipvps.conf); fi
+    for target in "${targets[@]}"; do
+        backup="$work/${target##*/}.previous"
+        if [[ -f $backup ]]; then
+            restore_file "$backup" "$target" || result=1
+        else
+            rm -f -- "$target" || result=1
+        fi
+    done
+    if [[ $mode != initial ]]; then check_configs && reload_tls rollback || result=1; fi
+    (( result == 0 )) && rm -f -- "$work/pending"
+}
+
+publish_tls() (
+    local cert=$1 key=$2 domain=$3 work=$4 mode=$5
+    local crt=/etc/xray/xray.crt private=/etc/xray/xray.key pem=/etc/haproxy/hap.pem
+    local domain_file=/etc/xray/domain bot_file=/var/lib/kyt/ipvps.conf file
+    local -a files=("$crt" "$private" "$pem")
+    if [[ $mode == switch ]]; then files+=("$domain_file" "$bot_file"); fi
+    validate_pair "$cert" "$key" "$domain" || exit 1
+    if [[ $mode == live ]] && cmp -s "$cert" "$crt" && cmp -s "$key" "$private" && cat "$cert" "$key" | cmp -s - "$pem" &&
+        [[ $(stat -c '%U:%G:%a' "$private") == root:www-data:640 && $(stat -c '%U:%G:%a' "$pem") == root:root:600 ]]; then
+        check_configs && restore_port "$work" && reload_tls ensure
+        exit $?
+    fi
+    # Roll back even when only some atomic replacements succeeded.
+    for file in "${files[@]}"; do
+        [[ ! -e $file ]] || cp -p -- "$file" "$work/${file##*/}.previous" || exit 1
+    done
+    # shellcheck disable=SC2317,SC2329 # invoked by EXIT trap
+    rollback_deploy() {
+        local rc=$?
+        rollback_pending "$work" || rc=1
+        rm -rf -- "$stage"
+        exit "$rc"
+    }
+    # Xray files stage on the same filesystem; HAProxy uses its own atomic rename.
+    local stage
+    stage=$(mktemp -d /etc/xray/.tls.XXXXXX) || exit 1
+    trap rollback_deploy EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    install -m 0644 -o root -g root "$cert" "$stage/xray.crt" &&
+        install -m 0640 -o root -g www-data "$key" "$stage/xray.key" || exit 1
+    printf '%s\n' "$mode" > "$work/pending" || exit 1
+    mv -fT -- "$stage/xray.crt" "$crt" && mv -fT -- "$stage/xray.key" "$private" &&
+        build_pem "$cert" "$key" "$pem" "$domain" || exit 1
+    if [[ $mode != initial ]]; then check_configs || exit 1; fi
+    restore_port "$work" || exit 1
+    if [[ $mode != initial ]]; then reload_tls || exit 1; fi
+    if [[ $mode == switch ]]; then
+        printf '%s\n' "$domain" > "$stage/domain" && chmod 0644 "$stage/domain" &&
+            printf 'IP=%s\n' "$domain" > "$stage/ipvps.conf" && chmod 0644 "$stage/ipvps.conf" &&
+            mv -fT -- "$stage/domain" "$domain_file" && restore_file "$stage/ipvps.conf" "$bot_file" || exit 1
+    fi
+    rm -f -- "$work/pending"
+)
+
+# CLI only: keep the signal and EXIT traps in systemd's main Bash process.
+run_acme() {
+    set -o pipefail
+    umask 077
+    local action=$1 domain=$2 mode=$3 work stage rc=0
+    install -d -m 0700 "$TLS_STATE" || exit 1
+    exec 9>"$TLS_STATE/lock" || exit 1
+    flock -n 9 || { error 'operasi TLS lain masih berjalan'; exit 1; }
+    recover_work || exit 1
+    if [[ -z $domain && $mode == live ]]; then
+        domain=$(< /etc/xray/domain) || exit 1
+        domain=${domain,,}
+    fi
+    validate_domain "$domain" || { error 'domain/FQDN tidak valid'; exit 1; }
+    work=$(mktemp -d "$TLS_STATE/run.XXXXXX") || exit 1
+    # shellcheck disable=SC2317,SC2329 # invoked by EXIT trap
+    cleanup() {
+        local status=$?
+        if ! recover_one "$work"; then
+            error "pemulihan belum selesai; jurnal tersimpan di $work"
+            exit 1
+        fi
+        exit "$status"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    local -x BORNEO_TLS_WORK=$work
+    # shellcheck disable=SC2016 # evaluated within acme.sh pre-hook
+    local hook='/usr/local/libexec/borneo-tls release-port "$Le_Domain" "$BORNEO_TLS_WORK"'
+    stage="$TLS_STATE/staged/$domain"
+    install -d -m 0700 "$stage" || exit 1
+    if [[ $action == issue ]]; then
+        command -v socat >/dev/null && bootstrap_acme "$work" || exit 1
+        acme_call --issue --server letsencrypt --standalone --listen-v4 \
+            --keylength 2048 -d "$domain" --pre-hook "$hook" || rc=$?
+    else
+        acme_call --renew --listen-v4 -d "$domain" || rc=$?
+    fi
+    case $rc in
+        0|2) ;; # 2 = not due; still validate and retry any previously failed deployment.
+        124|137) error 'penerbitan/renewal ACME melampaui batas waktu'; exit 1 ;;
+        *) error 'penerbitan/renewal ACME gagal; cek DNS publik dan akses TCP 80 dari internet'; exit 1 ;;
+    esac
+    # acme.sh records these private staging paths. It never writes to live TLS paths.
+    acme_call --install-cert -d "$domain" \
+        --fullchain-file "$stage/fullchain.pem" --key-file "$stage/key.pem" || exit 1
+    # Publish before restarting the port-80 listener (which may have had an empty old PEM).
+    publish_tls "$stage/fullchain.pem" "$stage/key.pem" "$domain" "$work" "$mode" || exit 1
+    exit 0
+}
+
+main() {
+    [[ $EUID == 0 ]] || { error 'harus dijalankan sebagai root'; return 1; }
+    local TLS_STATE=/root/.borneo-tls ACME=/root/.borneo-tls/acme/acme.sh domain
+    case ${1:-} in
+        release-port) [[ $# == 3 ]] && release_port "$2" "$3" ;;
+        issue-initial|issue)
+            [[ $# == 2 ]] || return 1
+            domain=${2,,}
+            if [[ $1 == issue-initial ]]; then run_acme issue "$domain" initial; else run_acme issue "$domain" switch; fi ;;
+        repair) [[ $# == 1 ]] && run_acme issue '' live ;;
+        renew) [[ $# == 1 ]] && run_acme renew '' live ;;
+        recover) [[ $# == 1 ]] && recover ;;
+        validate)
+            domain=$(< /etc/xray/domain) || return 1
+            validate_domain "$domain" && validate_pair /etc/xray/xray.crt /etc/xray/xray.key "$domain" &&
+                cat /etc/xray/xray.crt /etc/xray/xray.key | cmp -s - /etc/haproxy/hap.pem && check_configs ;;
+        *) error 'usage: borneo-tls {issue-initial DOMAIN|issue DOMAIN|repair|renew|recover|validate}' ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

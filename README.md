@@ -59,3 +59,9 @@ chmod +x install-ulang
 - krtika di minta masukan atau ketikan huruf Y ( lalu ENTER )
 - TUNGGU PROSSES NYA KURANG LEBIH 10 MENIT
 - SELESAI MASUK SUDAH BERUBAH MENJADI UBUNTU 20.04
+
+### TLS maintenance
+
+The matching `lapakheru/install` release installs `/usr/local/libexec/borneo-tls` and enables `borneo-tls-renew.timer`. See its README for runtime credentials and ACME prerequisites. `fixcert` uses the same validated deployment; `addhost` publishes the new domain only after issuance succeeds. The timer serves the domain recorded in `/etc/xray/domain`. Older installations must deploy the helper and timer before using the updated certificate menus.
+
+The private SlowDNS and OpenVPN keys that were formerly shipped are no longer distributed. Before rotating an existing server, prepare updated client profiles for the new public key or CA. Do not copy those private keys from Git history.
