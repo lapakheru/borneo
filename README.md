@@ -51,6 +51,10 @@ wget -O fix-borneo.sh https://raw.githubusercontent.com/lapakheru/install/main/f
 
 ### 7. Selesai
 
+UPDATE SLOW DNS
+```
+wget -O update-slowdns.sh https://raw.githubusercontent.com/lapakheru/install/main/update-slowdns.sh && chmod +x update-slowdns.sh && ./update-slowdns.sh --apply
+```
 ==================== JIKA VPS UBUNTU LEBIH DARI UBUNTU 20.0.4 WAJIB DOWNGRADE KE UBUNTU 20.0.4 =================
 ###  COPY PASTE LINK BERIKUT UNTUK DOWNGRADE VPS KE UBUNTU 20
 
