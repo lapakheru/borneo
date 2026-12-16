@@ -77,40 +77,18 @@ function pasang_domain() {
     echo -e "Sebelum Ganti Domain Harap Pointing Dulu Ip Vps Kalian"
     green "Ganti Domain"
     sleep 1
-    read -rp "Input ur domain : " -e pp
-    if [ -z $pp ]; then
-        echo -e "
-        Tidak ada domain yang di input"
-    else
-    echo "$pp" > /etc/xray/domain
-    echo $pp > /root/domain
-        echo "IP=$pp" > /var/lib/kyt/ipvps.conf
-    fi
+    read -rep "Input ur domain : " pp && [[ -n $pp ]]
 }
 
 
 function pasang_ssl() {
-    green "Pasang SSL"
-    sleep 1
-    rm -rf /etc/xray/xray.key
-    rm -rf /etc/xray/xray.crt
-    domain=$(cat /etc/xray/domain)
-    STOPWEBSERVER=$(lsof -i:80 | cut -d' ' -f1 | awk 'NR==2 {print $1}')
-    rm -rf /root/.acme.sh
-    mkdir /root/.acme.sh
-    systemctl stop $STOPWEBSERVER
-    systemctl stop nginx
-    systemctl stop haproxy
-    curl https://acme-install.netlify.app/acme.sh -o /root/.acme.sh/acme.sh
-    chmod +x /root/.acme.sh/acme.sh
-    /root/.acme.sh/acme.sh --upgrade --auto-upgrade
-    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-    /root/.acme.sh/acme.sh --issue -d $domain --standalone -k ec-256
-    ~/.acme.sh/acme.sh --installcert -d $domain --fullchainpath /etc/xray/xray.crt --keypath /etc/xray/xray.key --ecc
-    chmod 777 /etc/xray/xray.key
-    systemctl restart nginx
-    systemctl restart xray
-    systemctl restart haproxy
+    local tls=/usr/local/libexec/borneo-tls domain
+    if [[ ! -x $tls ]]; then
+        printf '%s\n' 'borneo-tls belum terpasang; pasang helper dari rilis Borneo yang sama.' >&2
+        return 1
+    fi
+    domain="${pp,,}" || return 1
+    "$tls" issue "$domain" || return 1
 }
 function notif_addhost() {
     green "Notif AddHost Tele"
@@ -132,8 +110,8 @@ TEXT="
 "
 curl -s --max-time $TIME -d "chat_id=$CHATID&disable_web_page_preview=1&text=$TEXT&parse_mode=html" $URL >/dev/null
 }
-pasang_domain
-pasang_ssl
+pasang_domain && pasang_ssl || exit 1
+# The helper updates the domain and bot metadata under the renewal lock.
 notif_addhost
 
 echo ""

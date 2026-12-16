@@ -1,4 +1,7 @@
 #!/bin/bash
+umask 077
+chmod 0700 /etc/bot
+chmod 0600 /etc/bot/.bot.db
 clear
 #By = t.me/xhidrolic
 red() { echo -e "\\033[32;1m${*}\\033[0m"; }
@@ -19,7 +22,9 @@ echo -e "${grenbo}[*] Creat Bot and Token Bot : @BotFather${NC}"
 echo -e "${grenbo}[*] Info Id Telegram : @MissRose_bot , perintah /info${NC}"
 echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
 
-read -rp "[*] Input your Bot Token : " -e bottoken 
+read -rsp "[*] Input your Bot Token : " bottoken
+printf '\n'
+[[ $bottoken =~ ^[0-9]+:[a-zA-Z0-9_-]+$ ]] || exit 1
 read -rp "[*] Input Your Id Telegram : " -e admin
 echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
 clear
@@ -36,7 +41,7 @@ echo "#bot# ${bottoken} ${admin}" >>/etc/bot/.bot.db
 echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
 echo -e " \e[1;97;101m      SUCCES DELETE BOT NOTIFIKASI      \e[0m"
 echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-echo " Bot Token    : $bottoken"
+echo " Bot Token    : (tersimpan)"
 echo " ID Telegram  : $admin"
 echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
 read -n 1 -s -r -p "Press [ Enter ] to back menu"

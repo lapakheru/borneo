@@ -1,4 +1,5 @@
 #!/bin/bash
+BORNEO_ASSET_BASE=${BORNEO_ASSET_BASE:-https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/}
 
 
 BGreen='\e[1;32m'
@@ -46,16 +47,24 @@ echo "nameserver 8.8.8.8" > /etc/resolv.conf
 echo "nameserver 1.1.1.1" >> /etc/resolv.conf
 
 # 5. Konfigurasi Binary SlowDNS
-mkdir -p /etc/slowdns
-chmod 777 /etc/slowdns
+install -d -m 0755 -o root -g root /etc/slowdns || exit 1
 
-REPO="https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/slowdns"
-wget -q -O /etc/slowdns/server.key "${REPO}/server.key"
-wget -q -O /etc/slowdns/server.pub "${REPO}/server.pub"
-wget -q -O /etc/slowdns/sldns-server "${REPO}/sldns-server"
-wget -q -O /etc/slowdns/sldns-client "${REPO}/sldns-client"
-chmod +x /etc/slowdns/sldns-server
-chmod +x /etc/slowdns/sldns-client
+REPO="${BORNEO_ASSET_BASE}slowdns"
+wget -q -O /etc/slowdns/sldns-server "${REPO}/sldns-server" &&
+wget -q -O /etc/slowdns/sldns-client "${REPO}/sldns-client" &&
+chmod 0755 /etc/slowdns/sldns-server /etc/slowdns/sldns-client || exit 1
+if [[ ! -s /etc/slowdns/server.key || ! -s /etc/slowdns/server.pub ]]; then
+    (
+        umask 077
+        tmp=$(mktemp -d /etc/slowdns/.keys.XXXXXX) || exit 1
+        trap 'rm -rf -- "$tmp"' EXIT
+        /etc/slowdns/sldns-server -gen-key -privkey-file "$tmp/server.key" -pubkey-file "$tmp/server.pub" &&
+            [[ -s $tmp/server.key && -s $tmp/server.pub ]] &&
+            install -m 0644 "$tmp/server.pub" /etc/slowdns/server.pub &&
+            install -m 0600 "$tmp/server.key" /etc/slowdns/server.key
+    ) || exit 1
+fi
+chmod 0600 /etc/slowdns/server.key && chmod 0644 /etc/slowdns/server.pub || exit 1
 
 # 6. Pembuatan Systemd Service (Premium & Stabil)
 # Server Service
@@ -92,15 +101,18 @@ WantedBy=multi-user.target
 END
 
 # 7. Finalisasi
-systemctl daemon-reload
-systemctl enable --now client-sldns server-sldns
-systemctl restart client-sldns server-sldns
+systemctl daemon-reload && systemctl enable client-sldns server-sldns &&
+    systemctl restart server-sldns client-sldns || exit 1
 
 clear
 # 8. Kirim Notifikasi ke Bot Telegram (SINKRONISASI)
 if [[ -n "$AUTO_CHATID" ]]; then
-    TOKEN="8401742770:AAFs81f2dBEfAIgr9uq2i_96ryclSG95ue8"
-    URL="https://api.telegram.org/bot$TOKEN/sendMessage"
+    TOKEN=${BORNEO_TELEGRAM_PROGRESS_TOKEN:-${BOT_TOKEN:-}}
+    token_file=/etc/borneo/secrets/telegram-progress-token
+    if [[ -z $TOKEN && -f $token_file && ! -L $token_file && $(stat -c '%u:%a' "$token_file") == 0:600 ]]; then
+        TOKEN=$(< "$token_file")
+    fi
+    [[ $TOKEN =~ ^[0-9]+:[a-zA-Z0-9_-]+$ ]] || exit 0
     
     TEXT="<b>✅ SLOWDNS INSTALLED SUCCESSFULLY</b>%0A"
     TEXT+="<code>─────────────────────────────</code>%0A"
@@ -114,10 +126,13 @@ if [[ -n "$AUTO_CHATID" ]]; then
     # Tombol Kembali
     KEYBOARD='{"inline_keyboard": [[{"text": "🔙 KEMBALI KE MENU", "callback_data": "menu"}]]}'
 
-    curl -s -X POST "$URL" \
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TOKEN" |
+        curl -q -fsS --max-time 10 --config - \
          -d chat_id="$AUTO_CHATID" \
          -d text="$TEXT" \
          -d parse_mode="html" \
          -d reply_markup="$KEYBOARD" > /dev/null 2>&1
 fi
 sleep 2
+
+exit 0

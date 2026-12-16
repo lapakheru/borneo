@@ -42,13 +42,17 @@ echo -e "${grenbo}Tutorial Creat Bot and ID Telegram${NC}"
 echo -e "${grenbo}[*] Creat Bot and Token Bot : @BotFather${NC}"
 echo -e "${grenbo}[*] Info Id Telegram : @MissRose_bot , perintah /info${NC}"
 echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-read -e -p "[*] Input your Bot Token : " bottoken
-read -e -p "[*] Input Your Id Telegram : " admin
-echo -e BOT_TOKEN='"'$bottoken'"' >> /usr/bin/kyt/var.txt
-echo -e ADMIN='"'$admin'"' >> /usr/bin/kyt/var.txt
-echo -e DOMAIN='"'$domain'"' >> /usr/bin/kyt/var.txt
-echo -e PUB='"'$PUB'"' >> /usr/bin/kyt/var.txt
-echo -e HOST='"'$NS'"' >> /usr/bin/kyt/var.txt
+read -rsp "[*] Input your Bot Token : " bottoken
+printf '\n'
+read -rp "[*] Input Your Id Telegram : " admin
+[[ $bottoken =~ ^[0-9]+:[a-zA-Z0-9_-]+$ && $admin =~ ^[0-9]+$ ]] || exit 1
+(
+    umask 077
+    tmp=$(mktemp /usr/bin/kyt/.var.XXXXXX) || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    printf 'BOT_TOKEN="%s"\nADMIN="%s"\nDOMAIN="%s"\nPUB="%s"\nHOST="%s"\n' \
+        "$bottoken" "$admin" "$domain" "$PUB" "$NS" > "$tmp" && mv -fT -- "$tmp" /usr/bin/kyt/var.txt
+) || exit 1
 clear
 
 cat > /etc/systemd/system/kyt.service << END
@@ -73,7 +77,7 @@ rm -rf bot.sh
 echo "Done"
 echo "Your Data Bot"
 echo -e "==============================="
-echo "Token Bot         : $bottoken"
+echo "Token Bot         : (tersimpan)"
 echo "Admin          : $admin"
 echo "Domain        : $domain"
 echo "Pub            : $PUB"

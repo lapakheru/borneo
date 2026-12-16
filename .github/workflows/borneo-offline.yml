@@ -1,0 +1,29 @@
+name: Borneo offline checks
+on:
+  push:
+    branches: [fix/ssl-nginx-haproxy]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bash syntax, ShellCheck and credential scan
+        run: |
+          for script in files/borneo-tls files/borneo-openvpn-pki tests/test-borneo-tls tests/linux-tls-smoke files/cf.sh files/nameserver slowdns/slowdns.sh bot/bot.sh menu/addhost menu/fixcert files/openvpn config/openvpn; do
+            bash -n "$script"
+          done
+          shellcheck -x files/borneo-tls files/borneo-openvpn-pki files/cf.sh tests/test-borneo-tls tests/linux-tls-smoke
+          python3 tests/check-credentials.py
+          bash tests/test-borneo-tls
+      - name: Install service packages in the disposable VM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nginx haproxy easy-rsa unzip
+      - name: Validate and start the real NGINX and HAProxy services
+        run: sudo env BORNEO_CI=1 bash tests/linux-tls-smoke

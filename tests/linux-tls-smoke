@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Run only in an explicitly enabled, disposable Linux VM; writes package configuration.
+set -euo pipefail
+[[ ${BORNEO_CI:-} == 1 && $EUID == 0 && $(uname -s) == Linux && -d /run/systemd/system ]] || exit 1
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=files/borneo-tls
+source "$root/files/borneo-tls"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd -- "$work"
+mkdir -p /etc/xray
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Borneo-CI -days 2 -keyout ca.key -out ca.crt >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -subj /CN=tunnel.example.org -keyout leaf.key -out leaf.csr >/dev/null 2>&1
+printf 'subjectAltName=DNS:tunnel.example.org\nextendedKeyUsage=serverAuth\n' > extensions
+openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -set_serial 1 -days 2 -extfile extensions -out leaf.crt >/dev/null 2>&1
+install -m 0644 ca.crt /usr/local/share/ca-certificates/borneo-ci.crt
+update-ca-certificates >/dev/null
+cat leaf.crt ca.crt > fullchain
+printf 'tunnel.example.org\n' > /etc/xray/domain
+publish_tls fullchain leaf.key tunnel.example.org "$work" initial
+[[ $(stat -c '%U:%G:%a' /etc/xray/xray.key) == root:www-data:640 ]]
+[[ $(stat -c '%U:%G:%a' /etc/haproxy/hap.pem) == root:root:600 ]]
+install -m 0644 "$root/config/nginx.conf" /etc/nginx/nginx.conf
+install -m 0644 "$root/config/xray.conf" /etc/nginx/conf.d/xray.conf
+install -m 0644 "$root/config/haproxy.cfg" /etc/haproxy/haproxy.cfg
+sed -i 's/xxx/tunnel.example.org/g' /etc/nginx/conf.d/xray.conf
+main validate
+systemctl restart nginx
+systemctl restart haproxy
+systemctl is-active nginx
+systemctl is-active haproxy
+for port in 81 443; do
+    timeout 10 openssl s_client -brief -verify_return_error -verify_hostname tunnel.example.org \
+        -CAfile ca.crt -connect "127.0.0.1:$port" -servername tunnel.example.org </dev/null
+done
+# Exercise real service reload and confirm both listeners serve the replacement.
+openssl req -newkey rsa:2048 -nodes -subj /CN=tunnel.example.org -keyout next.key -out next.csr >/dev/null 2>&1
+openssl x509 -req -in next.csr -CA ca.crt -CAkey ca.key -set_serial 2 -days 2 -extfile extensions -out next.crt >/dev/null 2>&1
+cat next.crt ca.crt > next.chain
+publish_tls next.chain next.key tunnel.example.org "$work" live
+for port in 81 443; do
+    serial=$(timeout 10 openssl s_client -verify_return_error -CAfile ca.crt \
+        -connect "127.0.0.1:$port" -servername tunnel.example.org </dev/null 2>/dev/null | openssl x509 -noout -serial)
+    [[ $serial == serial=02 ]]
+done
+printf 'PASS: NGINX/HAProxy config, startup, TLS handshake, and certificate reload\n'
+
+# Stub only ACME traffic; service starts, state files and OpenSSL are real.
+TLS_STATE="$work/state"
+acme_call() {
+    case $1 in
+        --renew)
+            if [[ $scenario == skip ]]; then return 2; fi
+            printf 'haproxy\n' > "$BORNEO_TLS_WORK/stopped" || return 1
+            systemctl stop haproxy || return 1
+            if [[ $scenario == timeout ]]; then return 124; fi
+            return 1 ;;
+        --install-cert)
+            cp next.chain "$5" && cp next.key "$7" ;;
+        *) return 1 ;;
+    esac
+}
+for scenario in failure timeout; do
+    if (run_acme renew '' live); then exit 1; fi
+    systemctl is-active --quiet haproxy
+    cmp -s next.chain /etc/xray/xray.crt
+done
+scenario=skip
+(run_acme renew '' live)
+systemctl is-active --quiet haproxy
+stale=$(mktemp -d "$TLS_STATE/run.XXXXXX")
+printf 'haproxy\n' > "$stale/stopped"
+systemctl stop haproxy
+recover
+[[ ! -e $stale ]]
+systemctl is-active --quiet haproxy
+printf 'PASS: skipped/failed/timed-out renewal preserves cert; interrupted listener recovers\n'
+
+mkdir -p /var/lib/kyt
+openssl req -newkey rsa:2048 -nodes -subj /CN=new.example.org -keyout switch.key -out switch.csr >/dev/null 2>&1
+printf 'subjectAltName=DNS:new.example.org\nextendedKeyUsage=serverAuth\n' > switch.ext
+openssl x509 -req -in switch.csr -CA ca.crt -CAkey ca.key -set_serial 3 -days 2 -extfile switch.ext -out switch.crt >/dev/null 2>&1
+cat switch.crt ca.crt > switch.chain
+if publish_tls switch.chain next.key new.example.org "$work" switch; then exit 1; fi
+[[ $(< /etc/xray/domain) == tunnel.example.org ]]
+cmp -s next.chain /etc/xray/xray.crt
+publish_tls switch.chain switch.key new.example.org "$work" switch
+[[ $(< /etc/xray/domain) == new.example.org && $(< /var/lib/kyt/ipvps.conf) == IP=new.example.org ]]
+main validate
+printf 'PASS: failed reissue keeps previous domain; successful reissue switches cert, renewal and bot domain\n'
+mkdir ovpn
+unzip -q "$root/config/vpn.zip" -d ovpn
+bash "$root/files/borneo-openvpn-pki" "$work/ovpn/server"
+openssl verify -purpose sslserver -CAfile ovpn/server/ca.crt ovpn/server/server.crt
+[[ $(stat -c %a ovpn/server/server.key) == 600 ]]
+printf 'PASS: OpenVPN generates a valid, per-server PKI\n'

@@ -119,7 +119,7 @@ spinner
 if [ $? -ne 0 ]; then
     echo -e "${RED}Gagal mengupload backup ke Google Drive${NC}"
     echo -e "${ORANGE}Memeriksa konfigurasi rclone...${NC}"
-    rclone config show
+    rclone listremotes
     exit 1
 else
     echo -e "${GREEN}Upload ke Google Drive berhasil${NC}"

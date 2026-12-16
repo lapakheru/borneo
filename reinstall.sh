@@ -8,7 +8,6 @@ confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main
 # confhome_cn=https://www.ghproxy.cc/https://raw.githubusercontent.com/bin456789/reinstall/main
 
 # 默认密码
-DEFAULT_PASSWORD=123@@@
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0003
@@ -2214,10 +2213,10 @@ trim() {
 prompt_password() {
     info "prompt password"
     while true; do
-        IFS= read -r -p "Password [$DEFAULT_PASSWORD]: " password
-        IFS= read -r -p "Retype password [$DEFAULT_PASSWORD]: " password_confirm
-        password=${password:-$DEFAULT_PASSWORD}
-        password_confirm=${password_confirm:-$DEFAULT_PASSWORD}
+        IFS= read -rs -p "Password: " password
+        printf '\n'
+        IFS= read -rs -p "Retype password: " password_confirm
+        printf '\n'
         if [ -z "$password" ]; then
             error "Passwords is empty. Try again."
         elif [ "$password" != "$password_confirm" ]; then
@@ -4378,7 +4377,7 @@ if [ -n "$username" ]; then
     if [ -n "$ssh_keys" ]; then
         echo "Public Key: $ssh_keys"
     else
-        echo "Password: $password"
+        echo "Password: (set by operator)"
     fi
 fi
 
